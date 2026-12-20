@@ -210,6 +210,35 @@ during the `org-bootstrap-publish-static-dirs' copy phase.
 Example: \"\\\\(?:/\\\\.git/\\\\|/\\\\.DS_Store\\\\'\\\\|\\\\.xcf\\\\'\\\\)\""
   :type '(choice (const :tag "None" nil) regexp))
 
+(defcustom org-bootstrap-publish-blocked-regexps '("\\bevie")
+  "Privacy blocklist: regexps that must never appear in published output.
+Each regexp is an Emacs regexp matched case-insensitively
+(case-fold-search).  The default \"\\\\bevie\" starts with a word
+boundary so it matches \"Evie\", \"EVIE\", \"Evie's\", \"evies\",
+\"evie.jpg\", and \"Evie2024\" without matching words like
+\"Preview\", \"Stevie\", or \"levied\".  Each regexp is matched against:
+- a post's raw text (title, tags, property drawers, body) at parse
+  time — a match in a post that would otherwise be published fails
+  the build immediately;
+- paths copied by `org-bootstrap-publish-static-dirs' and files
+  listed by built-in galleries — matches are excluded from the
+  output and reported;
+- every page, feed and index the build writes — a match fails the
+  build before the file is written.
+Posts carrying an `org-bootstrap-publish-exclude-tags' tag (e.g.
+noexport) are never published, so their content does not trip this
+check.  Set to nil to disable."
+  :type '(repeat regexp))
+
+(defcustom org-bootstrap-publish-audit-metadata t
+  "When non-nil, audit embedded metadata of non-text output files.
+During `org-bootstrap-publish--audit-output', non-text files whose
+raw bytes match `org-bootstrap-publish-blocked-regexps' are checked
+with `exiftool' (when installed) and flagged only if an actual
+metadata value matches.  Random byte coincidences in binary data are
+ignored.  Skipped with a message when exiftool is unavailable."
+  :type 'boolean)
+
 (defcustom org-bootstrap-publish-layout 'sidebar
   "Page layout style.
 `sidebar' (default) puts the navigation in a vertical bar on the
@@ -389,8 +418,22 @@ search results."
   "Create DIR (and any missing parents) unless it already exists."
   (unless (file-directory-p dir) (make-directory dir t)))
 
+(defun org-bootstrap-publish--blocked-match (text)
+  "Return the first blocked regexp matching TEXT, or nil.
+Uses `org-bootstrap-publish-blocked-regexps', case-insensitively.
+Nil-safe: returns nil for nil or non-string TEXT."
+  (and (stringp text)
+       org-bootstrap-publish-blocked-regexps
+       (let ((case-fold-search t))
+         (cl-some (lambda (rx) (and (string-match-p rx text) rx))
+                  org-bootstrap-publish-blocked-regexps))))
+
 (defun org-bootstrap-publish--write (path content)
   "Write CONTENT to PATH as UTF-8, creating parent directories."
+  (let ((hit (org-bootstrap-publish--blocked-match content)))
+    (when hit
+      (error "org-bootstrap-publish: refusing to write %s: generated content matches blocked regexp %S (see `org-bootstrap-publish-blocked-regexps')"
+             path hit)))
   (org-bootstrap-publish--mkdir (file-name-directory path))
   (with-temp-file path
     (set-buffer-file-coding-system 'utf-8)
@@ -472,6 +515,13 @@ Accepts the property written with or without Org's accumulating
                        (type    (cdr (assoc "EXPORT_HUGO_TYPE" props)))
                        (thumb (org-bootstrap-publish--thumbnail props))
                        (summary (org-bootstrap-publish--summary body)))
+                  (let ((hit (or (org-bootstrap-publish--blocked-match title)
+                                 (org-bootstrap-publish--blocked-match
+                                  (mapconcat #'identity tags " "))
+                                 (org-bootstrap-publish--blocked-match raw))))
+                    (when hit
+                      (error "org-bootstrap-publish: refusing to publish %s: post %S matches blocked regexp %S (see `org-bootstrap-publish-blocked-regexps')"
+                             file title hit)))
                   (push (list :title title
                               :tags tags
                               :date date
@@ -689,7 +739,7 @@ entries in `org-bootstrap-publish-shortcodes' share the dispatch."
            body t t)))
   body)
 
-(defconst org-bootstrap-publish--cache-version 15
+(defconst org-bootstrap-publish--cache-version 16
   "Bump to invalidate every cached `--org->html' result.
 Increment when the renderer's output changes for the same input
 (e.g. shortcode rewriter, bootstrapifier, or ox-html settings).")
@@ -1198,13 +1248,21 @@ Rendered under the body of every post and gallery article."
      "</article>\n")))
 
 (defun org-bootstrap-publish--gallery-images (source-file section)
-  "Image filenames in SOURCE-FILE's static/SECTION dir, newest-first by name."
+  "Image filenames in SOURCE-FILE's static/SECTION dir, newest-first by name.
+Images whose path matches `org-bootstrap-publish-blocked-regexps' are excluded."
   (let* ((dir (expand-file-name (concat "static/" section)
                                 (file-name-directory source-file)))
          (re  "\\.\\(?:gif\\|webp\\|jpe?g\\|tiff?\\|png\\|bmp\\)\\'"))
     (when (file-directory-p dir)
-      (sort (directory-files dir nil re t)
-            (lambda (a b) (string-greaterp a b))))))
+      (let (result)
+        (dolist (name (directory-files dir nil re t))
+          (let* ((path (expand-file-name name dir))
+                 (blocked (org-bootstrap-publish--blocked-match path)))
+            (if blocked
+                (message "org-bootstrap-publish: excluded blocked gallery image %s (regexp %S)"
+                         path blocked)
+              (push name result))))
+        (sort result (lambda (a b) (string-greaterp a b)))))))
 
 (defun org-bootstrap-publish--render-gallery (post source-file &optional newer older)
   "Render a masonry gallery page for POST, pulling images from
@@ -1698,25 +1756,47 @@ historical bullet-list behaviour."
 
 (defun org-bootstrap-publish--copy-static (source-file out-dir)
   "Copy each `org-bootstrap-publish-static-dirs' beside SOURCE-FILE into OUT-DIR.
-Files matching `org-bootstrap-publish-static-exclude-regex' are skipped."
-  (cl-labels
-      ((copy-tree-filtered (src dst regex)
-         (unless (and regex (string-match-p regex src))
-           (cond
-            ((file-directory-p src)
-             (org-bootstrap-publish--mkdir dst)
-             (dolist (file (directory-files src t directory-files-no-dot-files-regexp))
-               (copy-tree-filtered
-                file
-                (expand-file-name (file-name-nondirectory file) dst)
-                regex)))
-            (t
-             (copy-file src dst t t t))))))
+Files matching `org-bootstrap-publish-static-exclude-regex' are skipped
+silently; paths matching `org-bootstrap-publish-blocked-regexps' are
+excluded and reported in one summary message per static-dirs entry."
+  (let ((base-dir (file-name-directory (expand-file-name source-file))))
     (dolist (name org-bootstrap-publish-static-dirs)
-      (let ((src (expand-file-name name (file-name-directory source-file)))
-            (dst (expand-file-name name out-dir)))
+      (let ((src (expand-file-name name base-dir))
+            (dst (expand-file-name name out-dir))
+            (blocked-paths nil)
+            (blocked-rxps nil))
         (when (file-directory-p src)
-          (copy-tree-filtered src dst org-bootstrap-publish-static-exclude-regex))))))
+          (cl-labels
+              ((copy-tree-filtered (src dst regex)
+                 (let ((blocked (org-bootstrap-publish--blocked-match src)))
+                   (cond
+                    (blocked
+                     (push (file-relative-name src base-dir) blocked-paths)
+                     (cl-pushnew blocked blocked-rxps :test #'equal))
+                    ((and regex (string-match-p regex src)) nil)
+                    ((file-directory-p src)
+                     (org-bootstrap-publish--mkdir dst)
+                     (dolist (file (directory-files
+                                    src t directory-files-no-dot-files-regexp))
+                       (copy-tree-filtered
+                        file
+                        (expand-file-name (file-name-nondirectory file) dst)
+                        regex)))
+                    (t
+                     (copy-file src dst t t t))))))
+            (copy-tree-filtered
+             src dst org-bootstrap-publish-static-exclude-regex)))
+        (when blocked-paths
+          (let ((n (length blocked-paths)))
+            (message
+             "org-bootstrap-publish: excluded %d blocked static path(s) under %s (regexp(s) %s)%s"
+             n name
+             (mapconcat (lambda (rx) (format "%S" rx))
+                        (nreverse blocked-rxps) ", ")
+             (if (<= n 5)
+                 (concat ": "
+                         (mapconcat #'identity (nreverse blocked-paths) ", "))
+               ""))))))))
 
 (defun org-bootstrap-publish--copy-assets (out-dir)
   "Copy the stylesheet and write search.js into OUT-DIR/assets/."
@@ -1729,6 +1809,158 @@ Files matching `org-bootstrap-publish-static-exclude-regex' are skipped."
     (org-bootstrap-publish--write
      (expand-file-name "search.js" dst-dir)
      org-bootstrap-publish--search-js)))
+
+(defun org-bootstrap-publish--clean-out-dir (out)
+  "Delete all contents of OUT, keeping the directory itself."
+  (when (file-directory-p out)
+    (dolist (f (directory-files out t directory-files-no-dot-files-regexp))
+      (if (file-directory-p f)
+          (delete-directory f t)
+        (delete-file f)))))
+
+(defconst org-bootstrap-publish--text-file-regexp
+  "\\.\\(?:html?\\|xml\\|json\\|txt\\|js\\|css\\|md\\)\\'"
+  "Regexp matching output text-file extensions scanned for blocked content.")
+
+(defun org-bootstrap-publish--audit-metadata (out-dir)
+  "Return a list of hit description strings for media metadata in OUT-DIR.
+Uses `grep' to pre-filter files whose raw bytes match a blocked
+regexp, then `exiftool -j' to confirm the match is in actual
+metadata (not random binary bytes).  Returns nil when the blocklist
+or `org-bootstrap-publish-audit-metadata' is nil, or when grep or
+exiftool is unavailable (with a message for the latter)."
+  (when (and org-bootstrap-publish-audit-metadata
+             org-bootstrap-publish-blocked-regexps
+             (file-directory-p out-dir))
+    (if (not (executable-find "grep"))
+        (progn
+          (message "org-bootstrap-publish: grep not found — skipping media metadata audit")
+          nil)
+      (let ((grep (executable-find "grep"))
+            candidates)
+        (with-temp-buffer
+          (let ((status
+                 (apply #'call-process grep nil t nil
+                        (append '("-r" "-l" "-a" "-i" "-E")
+                                (cl-mapcan
+                                 (lambda (rx) (list "-e" rx))
+                                 org-bootstrap-publish-blocked-regexps)
+                                (list "--" (expand-file-name out-dir))))))
+            (cond
+             ((and (integerp status) (zerop status))
+              (setq candidates (split-string (buffer-string) "\n" t)))
+             ((equal status 1) nil)
+             (t
+              (message "org-bootstrap-publish: grep failed (status %s) — skipping media metadata audit"
+                       status)))))
+        (setq candidates
+              (sort (cl-remove-if
+                     (lambda (f)
+                       (string-match-p
+                        org-bootstrap-publish--text-file-regexp f))
+                     candidates)
+                    #'string<))
+        (cond
+         ((null candidates) nil)
+         ((not (executable-find "exiftool"))
+          (message "org-bootstrap-publish: exiftool not found — skipping media metadata audit")
+          nil)
+         (t
+          (let ((exiftool (executable-find "exiftool"))
+                (hits nil))
+            (with-temp-buffer
+              (let ((status
+                     (apply #'call-process exiftool nil t nil
+                            (append '("-j" "-G1" "-s" "-m" "-q" "-q"
+                                      "-charset" "utf8" "--")
+                                    candidates))))
+                (cond
+                 ((and (integerp status) (zerop status)
+                       (> (buffer-size) 0))
+                  (let ((objects
+                         (condition-case nil
+                             (progn
+                               (goto-char (point-min))
+                               (condition-case nil
+                                   (json-parse-buffer
+                                    :object-type 'alist :array-type 'list)
+                                 (error
+                                  (let ((json-object-type 'alist)
+                                        (json-array-type 'list))
+                                    (json-parse-buffer)))))
+                           (error nil))))
+                    (dolist (obj objects)
+                      (let* ((sf (cdr (or (assoc "SourceFile" obj)
+                                          (assq 'SourceFile obj))))
+                             (rel (if (stringp sf)
+                                      (file-relative-name sf out-dir)
+                                    "")))
+                        (dolist (pair obj)
+                          (let ((key (let ((k (car pair)))
+                                       (if (symbolp k) (symbol-name k) k))))
+                            (unless (equal key "SourceFile")
+                              (let ((val (cdr pair)))
+                                (cond
+                                 ((stringp val)
+                                  (let ((rx
+                                         (org-bootstrap-publish--blocked-match
+                                          val)))
+                                    (when rx
+                                      (cl-pushnew
+                                       (format "%s (metadata %s, regexp %S)"
+                                               rel key rx)
+                                       hits :test #'equal))))
+                                 ((listp val)
+                                  (dolist (el val)
+                                    (when (stringp el)
+                                      (let ((rx
+                                             (org-bootstrap-publish--blocked-match
+                                              el)))
+                                        (when rx
+                                          (cl-pushnew
+                                           (format
+                                            "%s (metadata %s, regexp %S)"
+                                            rel key rx)
+                                           hits :test #'equal)))))))))))))))
+                 ((and (integerp status) (not (zerop status)))
+                  (message
+                   "org-bootstrap-publish: exiftool failed (exit %s) — skipping media metadata audit"
+                   status)))))
+            (nreverse hits))))))))
+
+(defun org-bootstrap-publish--audit-output (out-dir)
+  "Check OUT-DIR for blocked content; signal an error listing offenders.
+Checks every file path relative to OUT-DIR and the contents of text
+files (extensions html, htm, xml, json, txt, js, css, md) against
+`org-bootstrap-publish--blocked-match'.  Non-text files are also
+checked for blocked media metadata via `--audit-metadata'.  No-op
+when the blocklist is nil or OUT-DIR does not exist."
+  (when (and org-bootstrap-publish-blocked-regexps
+             (file-directory-p out-dir))
+    (let (hits)
+      (dolist (file (sort (directory-files-recursively out-dir "") #'string<))
+        (let* ((rel (file-relative-name file out-dir))
+               (hit (org-bootstrap-publish--blocked-match rel)))
+          (when hit
+            (push (format "%s (path, regexp %S)" rel hit) hits)))
+        (when (and (string-match-p
+                    org-bootstrap-publish--text-file-regexp file)
+                   (file-readable-p file))
+          (let ((hit
+                 (with-temp-buffer
+                   (insert-file-contents file)
+                   (org-bootstrap-publish--blocked-match
+                    (buffer-substring-no-properties (point-min) (point-max))))))
+            (when hit
+              (push (format "%s (content, regexp %S)"
+                            (file-relative-name file out-dir) hit)
+                    hits)))))
+      (dolist (h (org-bootstrap-publish--audit-metadata out-dir))
+        (push h hits))
+      (when hits
+        (error "org-bootstrap-publish: blocked content found in output %s: %s"
+               out-dir
+               (mapconcat #'identity (nreverse hits) "; "))))))
 
 ;;;; Entry point
 
@@ -1953,6 +2185,8 @@ fast local iteration.  Full publishes always pass nil for PREVIEW."
     (message "org-bootstrap-publish: parsed %d posts from %d source%s"
              (length all-posts) (length files)
              (if (= 1 (length files)) "" "s"))
+    (unless preview
+      (org-bootstrap-publish--clean-out-dir out))
     (let ((i 0) (total (length posts))
           (newer nil) (cur posts))
       (while cur
@@ -1973,6 +2207,7 @@ fast local iteration.  Full publishes always pass nil for PREVIEW."
                  org-bootstrap-publish--cache-misses
                  (if (= 1 org-bootstrap-publish--cache-misses) "" "es")
                  swept org-bootstrap-publish--cache-current-dir)))
+    (org-bootstrap-publish--audit-output out)
     (message "org-bootstrap-publish: wrote %d posts and %d tags to %s"
              (length posts) (length tag-counts) out)))
 
@@ -2014,6 +2249,8 @@ with `load' after the package and custom values are set up."
     org-bootstrap-publish-exclude-tags
     org-bootstrap-publish-static-dirs
     org-bootstrap-publish-static-exclude-regex
+    org-bootstrap-publish-blocked-regexps
+    org-bootstrap-publish-audit-metadata
     org-bootstrap-publish-bootstrap-css
     org-bootstrap-publish-bootstrap-js
     org-bootstrap-publish-highlight-css
@@ -2457,20 +2694,29 @@ Output is streamed to the *obp-publish* buffer."
            (with-current-buffer pub-buf
              (goto-char (point-max))
              (insert (format "\nBuild failed — %s\n" err)))
-         (with-current-buffer pub-buf
-           (goto-char (point-max))
-           (insert (format "\nDeploying to %s ...\n" project)))
-         (setq org-bootstrap-publish--deploy-process
-               (make-process
-                :name "obp-deploy"
-                :buffer pub-buf
-                :command (list wrangler
-                               "pages" "deploy" output-dir
-                               "--project-name" project
-                               "--commit-dirty=true"
-                               "--branch" branch)
-                :filter #'org-bootstrap-publish--publish-filter
-                :sentinel #'org-bootstrap-publish--wrangler-sentinel))))
+         (let ((audit-err
+                (condition-case e
+                    (progn (org-bootstrap-publish--audit-output output-dir) nil)
+                  (error (error-message-string e)))))
+           (if audit-err
+               (with-current-buffer pub-buf
+                 (goto-char (point-max))
+                 (insert (format "\nDeploy aborted — %s\n" audit-err))
+                 (message "org-bootstrap-publish-publish: deploy aborted — blocked content in output"))
+             (with-current-buffer pub-buf
+               (goto-char (point-max))
+               (insert (format "\nDeploying to %s ...\n" project)))
+             (setq org-bootstrap-publish--deploy-process
+                   (make-process
+                    :name "obp-deploy"
+                    :buffer pub-buf
+                    :command (list wrangler
+                                   "pages" "deploy" output-dir
+                                   "--project-name" project
+                                   "--commit-dirty=true"
+                                   "--branch" branch)
+                    :filter #'org-bootstrap-publish--publish-filter
+                    :sentinel #'org-bootstrap-publish--wrangler-sentinel))))))
      pub-buf)))
 
 ;;;###autoload
@@ -2703,10 +2949,26 @@ are skipped.  Output streams to the *obp-publish* buffer."
                               (goto-char (point-max))
                               (insert (format "Build failed — %s\n" err)))
                             (publish-next))
-                        (deploy-next
-                         (expand-file-name org-bootstrap-publish-output-dir)
-                         org-bootstrap-publish-cloudflare-project
-                         org-bootstrap-publish-cloudflare-branch))))
+                        (let* ((dir (expand-file-name
+                                     org-bootstrap-publish-output-dir))
+                               (audit-err
+                                (condition-case e
+                                    (progn
+                                      (org-bootstrap-publish--audit-output dir)
+                                      nil)
+                                  (error (error-message-string e)))))
+                          (if audit-err
+                              (progn
+                                (setq failed (1+ failed))
+                                (with-current-buffer pub-buf
+                                  (goto-char (point-max))
+                                  (insert (format "Deploy aborted — %s\n"
+                                                  audit-err)))
+                                (publish-next))
+                            (deploy-next
+                             dir
+                             org-bootstrap-publish-cloudflare-project
+                             org-bootstrap-publish-cloudflare-branch))))))
                   pub-buf)))))))
       (publish-next))))
 

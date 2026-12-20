@@ -414,6 +414,28 @@ If you have transient (built into Emacs 28+):
 
 Destination directories are created automatically, so deeply-nested entries work without further setup.
 
+** Privacy blocklist
+
+=org-bootstrap-publish-blocked-regexps= is a fail-closed privacy list of Emacs regexps that must never appear in published output.  It defaults to =("\\bevie")= (the maintainer's privacy list); override it per site or set it to =nil= to disable the check entirely.  Each regexp is an Emacs regexp matched case-insensitively.  The leading =\b= word-start boundary in the default avoids matching ordinary words like =Preview= while still matching =Evie=, =Evie's=, =evies=, and filenames such as =evie.jpg= or =blog--evie.jpg=.
+
+When enabled, the blocklist is enforced at every stage:
+
+- Published posts are checked at parse time against their raw text (title, tags, property drawers, and body).  A match on a post that would otherwise be published aborts the build with an error naming the source file, the heading, and the matched regexp.
+- Paths copied from =org-bootstrap-publish-static-dirs= whose path matches are excluded from the output, and gallery listings omit matching image files; gallery exclusions are reported individually, while static-copy exclusions are reported as one summary message per =org-bootstrap-publish-static-dirs= entry.
+- Every generated page, feed, and index is re-checked immediately before it is written; a match aborts the build before the file is written.
+
+Posts tagged with an =org-bootstrap-publish-exclude-tags= tag (such as =noexport=) are never published, so their content never trips the blocklist.
+
+Every full (non-preview) build clears the output directory before writing, once parsing has succeeded, so removed or excluded posts and stale static files cannot linger and be deployed.  A failed parse leaves the previous output untouched.  Preview builds do not clear the output directory.  The output directory is also audited for blocked content (both file paths and text-file contents) at the end of every build and again immediately before any wrangler deploy; =org-bootstrap-publish-publish= and =org-bootstrap-publish-publish-all= abort the deploy if a match is found.
+
+Embedded media metadata is audited too: =org-bootstrap-publish-audit-metadata= (default =t=) makes the output audit pre-filter non-text files with =grep= over their raw bytes for blocked regexp matches, then confirm candidates with =exiftool -j=.  A file is flagged only when an actual metadata tag value matches, so random byte coincidences in binary data are ignored; the hit is reported as =<file> (metadata <tag>, regexp ...)=.  This requires =exiftool= on =PATH=; if it is missing the metadata audit is skipped with a message.  Text-extension files are scanned directly rather than through exiftool.
+
+#+begin_src elisp
+;; Default: ("\\bevie")
+;; Override per site, or disable entirely:
+(setq org-bootstrap-publish-blocked-regexps nil)
+#+end_src
+
 ** Sidebar links for an umbrella site
 
 An aggregator usually wants the sidebar to point to section landings (=/blog/=, =/photos/=) and specific posts rather than tag pages.  =org-bootstrap-publish-menu-links= renders an alist of =(label . url)= pairs:

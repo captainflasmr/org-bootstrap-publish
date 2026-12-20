@@ -4,6 +4,20 @@
 
 All notable changes to this package.
 
+* 0.6.0 (2026-12-20)
+
+** Added
+
+- =org-bootstrap-publish-blocked-regexps= defcustom: fail-closed privacy blocklist of case-insensitive Emacs regexps (default =("\\bevie")=) that must never appear in published output.  The default uses a word-start boundary so it matches "Evie"/"evies"/"evie.jpg" without blocking ordinary words like "Preview".  Publishable posts matching a blocked regexp in their raw text (title, tags, property drawers, or body) abort the build at parse time with an error naming the file, heading, and regexp; excluded paths are skipped during static copies and omitted from gallery listings with a message; every generated page, feed, and index is re-checked at write time and aborts before writing on a match.  Posts carrying an =org-bootstrap-publish-exclude-tags= tag (e.g. =noexport=) never trip the check, and setting the list to =nil= disables the feature.  Propagated to async builds.
+- =org-bootstrap-publish-audit-metadata= defcustom (default =t=): the output audit pre-filters non-text files with =grep= over raw bytes and confirms matches with =exiftool -j=, flagging a file only when an actual metadata tag value matches a blocked regexp (random binary byte coincidences are ignored).  Requires =exiftool= on =PATH=; skipped with a message if unavailable.  Propagated to async builds.
+
+** Changed
+
+- Cache version bumped to 16 so cached HTML rendered before the write-time blocklist guard is invalidated and re-rendered.
+- Full (non-preview) builds now clear the output directory before writing, after parsing succeeds, so removed or excluded posts and stale static files cannot linger across builds and be deployed.  Preview builds and =org-bootstrap-publish-rebuild-current-post= leave the output directory intact.
+- The output directory is audited for blocked content (file paths, text-file contents, and embedded media metadata) at the end of every build and again immediately before any wrangler deploy; =org-bootstrap-publish-publish= and =org-bootstrap-publish-publish-all= abort the deploy on a hit.
+- Static-copy blocklist exclusions are now reported as one summary message per =org-bootstrap-publish-static-dirs= entry (listing individual paths when five or fewer were excluded) instead of one message per excluded path; =org-bootstrap-publish-static-exclude-regex= remains silent and gallery exclusion messages are unchanged.
+
 * Unreleased
 
 ** Added
