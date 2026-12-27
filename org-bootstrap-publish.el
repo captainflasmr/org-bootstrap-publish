@@ -1052,6 +1052,8 @@ POST, when given, is the post plist used for Open Graph tags."
              (org-bootstrap-publish--url "index.html"))
      (format "        <li><a href=\"%s\">All posts</a></li>\n"
              (org-bootstrap-publish--url "posts.html"))
+     (format "        <li><a href=\"%s\">Stats</a></li>\n"
+             (org-bootstrap-publish--url "stats.html"))
      (format "        <li><a href=\"%s\">Tags</a></li>\n"
              (org-bootstrap-publish--url "tags.html"))
      (mapconcat
@@ -1391,6 +1393,72 @@ prev/next navigation and keyboard support."
             year-posts "")
            "</ul>\n")))
       (reverse order) ""))))
+
+(defun org-bootstrap-publish--render-stats (posts tag-counts)
+  "Render the posts-per-year stats page for POSTS.
+One bar row per year, scaled against the busiest year.  A year label
+links to its tag page when TAG-COUNTS (from `--collect-tags') shows
+the site tags posts with that year; undated posts pool into a
+trailing \"Undated\" row."
+  (let* ((counts nil)
+         (total  (length posts)))
+    (dolist (p posts)
+      (let* ((date (plist-get p :date))
+             (year (if date (format-time-string "%Y" date) "Undated")))
+        (let ((cell (assoc year counts)))
+          (if cell
+              (setcdr cell (1+ (cdr cell)))
+            (push (cons year 1) counts)))))
+    ;; POSTS are newest-first, so COUNTS accumulated oldest-first;
+    ;; reversing renders the newest year first, Undated last.
+    (let* ((rows    (reverse counts))
+           (dated   (cl-remove-if
+                     (lambda (yc) (string= (car yc) "Undated")) rows))
+           (n-years (length dated))
+           (newest  (and dated (caar dated)))
+           (oldest  (and dated (caar (last dated))))
+           (max-n   (if rows (apply #'max (mapcar #'cdr rows)) 1))
+           (busiest (and dated
+                         (car (cl-sort (copy-sequence dated)
+                                       (lambda (a b) (> (cdr a) (cdr b)))))))
+           (summary (if (and dated busiest)
+                        (format
+                         "<p class=\"text-muted mb-0\">%d posts across %s &middot; busiest year: %s (%d posts) &middot; %.1f posts a year on average</p>\n"
+                         total
+                         (if (string= newest oldest)
+                             newest
+                           (concat oldest "&ndash;" newest))
+                         (car busiest) (cdr busiest)
+                         (/ (float total) n-years))
+                      "")))
+      (concat
+       "<header class=\"page-header mb-4\">\n"
+       (format "<h2>Posts per year <span class=\"text-muted fs-5\">(%d)</span></h2>\n"
+               total)
+       summary
+       "</header>\n"
+       (mapconcat
+        (lambda (yc)
+          (let* ((year (car yc))
+                 (n    (cdr yc))
+                 (pct  (round (* 100.0 (/ n (float max-n)))))
+                 (href (and (not (string= year "Undated"))
+                            (cdr (assoc year tag-counts))
+                            (org-bootstrap-publish--tag-url year)))
+                 (label (if href
+                            (format "<a class=\"obp-stat-year font-monospace text-decoration-none\" style=\"min-width:4.5rem\" href=\"%s\">%s</a>\n"
+                                    href (org-bootstrap-publish--escape year))
+                          (format "<span class=\"obp-stat-year font-monospace\" style=\"min-width:4.5rem\">%s</span>\n"
+                                  (org-bootstrap-publish--escape year)))))
+            (concat
+             "<div class=\"d-flex align-items-center gap-2 mb-2\">\n"
+             label
+             (format "<div class=\"progress flex-grow-1\" role=\"progressbar\" aria-label=\"Posts in %s\" aria-valuenow=\"%d\" aria-valuemin=\"0\" aria-valuemax=\"%d\" style=\"height:1.25rem;min-width:2rem\"><div class=\"progress-bar\" style=\"width:%d%%;background:var(--obp-accent)\"></div></div>\n"
+                     (org-bootstrap-publish--escape year) n max-n pct)
+             (format "<span class=\"badge text-bg-secondary\">%d</span>\n" n)
+             "</div>\n")))
+        rows "")
+       (if rows "" "<p class=\"text-muted\">No posts yet.</p>\n")))))
 
 (defun org-bootstrap-publish--render-tags-index (tag-counts)
   "Render the all-tags cloud from TAG-COUNTS (an alist of (tag . count))."
@@ -2063,6 +2131,12 @@ the next full build."
      (org-bootstrap-publish--page
       (format "Tags | %s" org-bootstrap-publish-site-title)
       (org-bootstrap-publish--render-tags-index tag-counts)
+      'listing))
+    (org-bootstrap-publish--write
+     (expand-file-name "stats.html" out)
+     (org-bootstrap-publish--page
+      (format "Posts per year | %s" org-bootstrap-publish-site-title)
+      (org-bootstrap-publish--render-stats posts tag-counts)
       'listing))
     (unless fast
       (let ((feed (org-bootstrap-publish--feed posts)))

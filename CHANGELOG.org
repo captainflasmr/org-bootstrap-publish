@@ -23,6 +23,7 @@ All notable changes to this package.
 ** Added
 
 - =org-bootstrap-publish-contact-links= and =org-bootstrap-publish-contact-text= defcustoms: render a contact box between the post body and the prev/next navigation on every post and gallery page, so readers always have a route to email, social profiles, or an about page.  Disabled by default; both variables are propagated to async/batch builds.
+- New built-in page =stats.html=: posts-per-year overview with a bar per year scaled against the busiest year, a busiest-year / posts-a-year summary line, and year labels linking to the =tags/YEAR/= tag page when the site tags posts by year.  Linked as "Stats" in the sidebar nav between "All posts" and "Tags".  Cheap to render, so it is written on every build including fast rebuilds; no cache bump needed since post-body HTML is unchanged.
 
 ** Removed
 
